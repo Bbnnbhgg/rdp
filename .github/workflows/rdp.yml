@@ -1,0 +1,186 @@
+# Secure RDP Access to GitHub Actions Runners via Tailscale
+#
+# See README.md for setup instructions. Required repository secrets:
+#   - TAILSCALE_AUTH_KEY : Tailscale auth key (reusable)
+#   - RDP_USERNAME       : username for the RDP account created on the runner
+#   - RDP_PASSWORD       : strong password for the RDP account
+
+name: RDP
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    # Keep the runner alive for up to 6 hours (GitHub-hosted maximum).
+    timeout-minutes: 360
+
+    steps:
+      - name: Validate Credentials
+        shell: pwsh
+        env:
+          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+          RDP_USERNAME: ${{ secrets.RDP_USERNAME }}
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $missing = @()
+          if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_AUTH_KEY)) { $missing += 'TAILSCALE_AUTH_KEY' }
+          if ([string]::IsNullOrWhiteSpace($env:RDP_USERNAME))      { $missing += 'RDP_USERNAME' }
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD))      { $missing += 'RDP_PASSWORD' }
+          if ($missing.Count -gt 0) {
+            Write-Error "Missing required repository secret(s): $($missing -join ', '). Add them under Settings > Secrets and variables > Actions."
+            exit 1
+          }
+
+          # Guard against accidentally pasting the masked value instead of the real one.
+          if ($env:RDP_USERNAME -eq '***' -or $env:RDP_PASSWORD -eq '***' -or $env:TAILSCALE_AUTH_KEY -eq '***') {
+            Write-Error "A secret value is literally '***'. Store the real value in GitHub Secrets - do not paste masked text."
+            exit 1
+          }
+
+          if ($env:RDP_USERNAME -match '[\\/\[\]:;|=,+*?<>]') {
+            Write-Error "RDP_USERNAME contains characters that are not allowed in Windows usernames."
+            exit 1
+          }
+
+          if ($env:RDP_PASSWORD.Length -lt 8) {
+            Write-Error "RDP_PASSWORD must be at least 8 characters long (Windows password policy)."
+            exit 1
+          }
+          if (-not ($env:RDP_PASSWORD -cmatch '[A-Z]' -and $env:RDP_PASSWORD -cmatch '[a-z]' -and $env:RDP_PASSWORD -match '\d')) {
+            Write-Warning "RDP_PASSWORD should include uppercase letters, lowercase letters, and numbers to satisfy Windows complexity requirements."
+          }
+
+          Write-Host "All required secrets are present."
+
+      - name: Configure RDP and Firewall
+        shell: pwsh
+        run: |
+          # Enable Remote Desktop connections.
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name 'fDenyTSConnections' -Value 0 -Force
+
+          # Disable Network Level Authentication for broader client compatibility.
+          # This is acceptable here because RDP is only reachable over the private
+          # Tailscale network, never from the public internet.
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name 'UserAuthentication' -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name 'SecurityLayer' -Value 0 -Force
+
+          # Replace the stock "Remote Desktop" firewall rules (which allow any address)
+          # with a rule that only allows RDP over the Tailscale CGNAT range 100.64.0.0/10.
+          Get-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue | Disable-NetFirewallRule
+          netsh advfirewall firewall delete rule name="RDP-Tailscale" | Out-Null
+          netsh advfirewall firewall add rule name="RDP-Tailscale" `
+            dir=in action=allow protocol=TCP localport=3389 remoteip=100.64.0.0/10 | Out-Null
+
+          Restart-Service -Name TermService -Force
+          Write-Host "RDP enabled; port 3389 allowed only from the Tailscale network (100.64.0.0/10)."
+
+      - name: Create RDP User
+        shell: pwsh
+        env:
+          RDP_USERNAME: ${{ secrets.RDP_USERNAME }}
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $username = $env:RDP_USERNAME
+          $securePassword = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
+
+          $existing = Get-LocalUser -Name $username -ErrorAction SilentlyContinue
+          if (-not $existing) {
+            New-LocalUser -Name $username -Password $securePassword -AccountNeverExpires -PasswordNeverExpires | Out-Null
+            Write-Host "Created local user '$username'."
+          } else {
+            Set-LocalUser -Name $username -Password $securePassword
+            Write-Host "User '$username' already exists; password updated."
+          }
+
+          foreach ($group in 'Remote Desktop Users', 'Administrators') {
+            if (-not (Get-LocalGroupMember -Group $group -Member $username -ErrorAction SilentlyContinue)) {
+              Add-LocalGroupMember -Group $group -Member $username
+              Write-Host "Added '$username' to '$group'."
+            }
+          }
+
+      - name: Install Tailscale
+        shell: pwsh
+        run: |
+          $installerUrl = 'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi'
+          $installerPath = Join-Path $env:TEMP 'tailscale-setup.msi'
+          Invoke-WebRequest -Uri $installerUrl -OutFile $installerPath
+          Start-Process msiexec.exe -ArgumentList '/i', "`"$installerPath`"", '/quiet', '/norestart' -Wait
+          Remove-Item $installerPath -Force
+          Write-Host "Tailscale installed."
+
+      - name: Connect to Tailscale
+        shell: pwsh
+        env:
+          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        run: |
+          $tailscale = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
+          if (-not (Test-Path $tailscale)) {
+            Write-Error "tailscale.exe not found at $tailscale. Installation may have failed."
+            exit 1
+          }
+
+          & $tailscale up --authkey=$env:TAILSCALE_AUTH_KEY --hostname=gh-runner-$env:GITHUB_RUN_ID
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "tailscale up failed with exit code $LASTEXITCODE."
+            exit 1
+          }
+
+          # Wait until Tailscale assigns an IPv4 address.
+          $tailscaleIP = $null
+          for ($i = 0; $i -lt 12 -and -not $tailscaleIP; $i++) {
+            $tailscaleIP = (& $tailscale ip -4 2>$null | Select-Object -First 1)
+            if (-not $tailscaleIP) { Start-Sleep -Seconds 5 }
+          }
+          if (-not $tailscaleIP) {
+            Write-Error "Tailscale did not assign an IPv4 address in time."
+            exit 1
+          }
+
+          echo "TAILSCALE_IP=$tailscaleIP" >> $env:GITHUB_ENV
+          Write-Host "Tailscale connected. IP address: $tailscaleIP"
+
+      - name: Verify RDP Connectivity
+        shell: pwsh
+        run: |
+          if (-not $env:TAILSCALE_IP) {
+            Write-Error "No Tailscale IP available to test."
+            exit 1
+          }
+          $test = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389 -WarningAction SilentlyContinue
+          if (-not $test.TcpTestSucceeded) {
+            Write-Error "Could not reach $($env:TAILSCALE_IP) on port 3389.`n$($test | Out-String)"
+            exit 1
+          }
+          Write-Host "RDP port 3389 is reachable on $($env:TAILSCALE_IP)."
+
+      - name: Maintain Connection
+        shell: pwsh
+        env:
+          RDP_USERNAME: ${{ secrets.RDP_USERNAME }}
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          Write-Host ""
+          Write-Host "=== RDP ACCESS ==="
+          Write-Host "Address: $env:TAILSCALE_IP"
+          Write-Host "Username: $env:RDP_USERNAME"
+          # The password comes from a GitHub secret, so GitHub automatically masks it
+          # as *** in the logs. Use the real value you configured in the secret.
+          Write-Host "Password: $env:RDP_PASSWORD"
+          Write-Host "=================="
+          Write-Host ""
+          Write-Host "Connect from a machine logged into the same Tailscale network."
+          Write-Host "Cancel this workflow run when you are finished to stop the runner."
+
+          while ($true) {
+            Write-Host "[$(Get-Date -Format u)] RDP session available - cancel the workflow to terminate"
+            Start-Sleep -Seconds 300
+          }
