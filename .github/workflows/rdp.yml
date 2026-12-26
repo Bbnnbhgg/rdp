@@ -52,7 +52,8 @@ jobs:
             exit 1
           }
           if (-not ($env:RDP_PASSWORD -cmatch '[A-Z]' -and $env:RDP_PASSWORD -cmatch '[a-z]' -and $env:RDP_PASSWORD -match '\d')) {
-            Write-Warning "RDP_PASSWORD should include uppercase letters, lowercase letters, and numbers to satisfy Windows complexity requirements."
+            Write-Error "RDP_PASSWORD must include uppercase letters, lowercase letters, and numbers to satisfy Windows complexity requirements."
+            exit 1
           }
 
           Write-Host "All required secrets are present."
@@ -184,3 +185,4 @@ jobs:
             Write-Host "[$(Get-Date -Format u)] RDP session available - cancel the workflow to terminate"
             Start-Sleep -Seconds 300
           }
+
